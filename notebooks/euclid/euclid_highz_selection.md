@@ -63,7 +63,7 @@ EAZY downloads its templates and filter curves (about 200 MB) the first time it 
 6. Inspect the candidates and add IRAC with forced photometry.
 7. Compare the number of candidates with the literature.
 
-**Runtime.** About 10 minutes, and a few minutes more the first time, when EAZY and `euclid_phot` download their files. Most of the time is spent in the SED fits of Sections 3 and 6 and in the forced photometry of Section 6.
+**Runtime.** About 10 minutes the first time on a laptop, and about 5 minutes when the catalog and the images are in the local cache. Section 6 reads forced photometry that was saved with the notebook. Measuring it again (`RUN_FORCED_PHOTOMETRY = True`), or changing the search circle or the cuts so that there are new candidates to measure, adds two to three minutes per candidate: about 30 minutes for the default circle.
 
 ## Imports
 
@@ -75,7 +75,7 @@ EAZY prints a message that it failed to import `dust_attenuation` each time it i
 # Uncomment the next lines to install dependencies if needed.
 # import sys
 # !bash forced_photometry/scripts/install.sh --python "{sys.executable}"
-# %pip install numpy==2.4.6 matplotlib==3.10.5 astropy==7.2.0 pyarrow==24.0.0 astropy-healpix==1.1.3 eazy==0.8.7
+# %pip install numpy==2.5.4 matplotlib==3.10.5 astropy==8.0.1 pandas==3.1.2 pyarrow==24.0.0 astropy-healpix==1.1.3 eazy==0.8.7
 ```
 
 ```{code-cell} ipython3
@@ -84,6 +84,7 @@ import io
 import os
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import eazy
 import eazy.photoz
@@ -105,7 +106,7 @@ sys.path.append('code_src')
 from euclid_highz_selection import (abmag, as_float_array, plot_sed, probability_below,  # noqa: E402
                                     redshift_pdf, show_stamp, signal_to_noise)
 
-# The forced photometry in Section 6 reads the DR1 images.
+# The image stamps and the forced photometry in Section 6 read the DR1 images.
 ep.set_data_access('DR1')
 
 %matplotlib inline
@@ -208,6 +209,12 @@ We ask for S/N ≥ 5 in both $J_E$ and $H_E$: a source detected in two bands is 
 This is the choice Allen et al. made when they applied the method to the Q1 data (their Section 6), where they also asked for no detection in $Y_E$ to select z > 8.
 We leave $Y_E$ free, so that the selection starts at z = 6.
 
+```{note}
+The forced photometry of Section 6 is saved with this notebook for the candidates of the search circle and the cuts below.
+If you change the position or the size of the circle, or the cuts, the candidates change, and the notebook has to measure the forced photometry of the new ones.
+This takes two to three minutes per candidate, about half an hour for the 12 candidates of the default circle, and longer for a larger area.
+```
+
 ```{code-cell} ipython3
 # Center (degrees) and radius (degrees) of the search circle in EDF-N.
 FIELD_RA, FIELD_DEC, FIELD_RADIUS = 269.73, 66.02, 0.25
@@ -223,6 +230,8 @@ P_LOW_MAX = 0.05     # ... at most this much
 # Section 6: side of the forced photometry field and of the image stamps (arcsec).
 FOLLOWUP_SIZE = 20.0
 STAMP_SIZE = 8.0
+# Section 6: set to True to measure the forced photometry again (about 30 minutes) instead of reading the saved fluxes.
+RUN_FORCED_PHOTOMETRY = False
 ```
 
 The MER catalog has several flux measurements per band.
@@ -736,7 +745,7 @@ Allen et al. find in their simulations that the contamination by brown dwarfs is
 Allen et al. (2026) inspected the images of their Q1 candidates and found that most were artifacts, for example persistence and ghosts in the near-infrared images.
 They also show that Spitzer/IRAC fluxes at 3.6 and 4.5 μm are needed to separate high-redshift galaxies from brown dwarfs and from red galaxies at lower redshift: these sources are much brighter in IRAC than a young galaxy at z > 6.
 
-The DR1 catalog has no IRAC fluxes in EDF-N.
+The DR1 catalog has columns for IRAC fluxes, but they are empty in this release.
 We measure them with forced photometry, using the `euclid_phot` package: it fits a model of every source in a small field to the pixels of each image, with the positions and shapes fixed and only the fluxes free.
 Sources that are blended in the IRAC images, which have a PSF of about 2 arcsec, are fit together.
 See the [forced photometry notebooks](forced_photometry/README.md) for the method.
@@ -757,7 +766,26 @@ Sources outside the field are not modeled, and the IRAC PSF spreads some of thei
 The fluxes in the Euclid bands are the same in both.
 This is accurate enough here, where the question is whether a candidate is one or two magnitudes brighter in IRAC than in $H_E$.
 
-We give `euclid_phot` the source list (`mer_catalog`) from the same Parquet files as in Section 1.
+The fit takes two to three minutes per field the first time, about half an hour for our candidates.
+The fluxes we measured are therefore saved with this notebook, in `code_src/euclid_highz_forced_photometry.ecsv`, and the notebook reads them from this file.
+It runs the fit only when you set `RUN_FORCED_PHOTOMETRY = True` in Section 1, or when the file does not have all the candidates, because you changed the search circle or the cuts. The fit then runs for all the candidates, at two to three minutes each, and the new fluxes replace the file.
+
+We follow up all candidates, ordered by redshift.
+
+```{code-cell} ipython3
+followup = candidates[np.argsort(candidates['z_phot'])[::-1]]
+followup['object_id', 'ra', 'dec', 'z_phot', 'mag_h', 'chi2_galaxy', 'chi2_star'].pprint_all()
+
+FORCED_BANDS = ['VIS', 'Y', 'J', 'H', 'IRAC1', 'IRAC2']
+forced_columns = [f'forced_{kind}_{band}' for band in FORCED_BANDS for kind in ('flux', 'error')]
+forced_file = 'code_src/euclid_highz_forced_photometry.ecsv'
+
+saved = Table.read(forced_file) if os.path.exists(forced_file) else None
+run_fit = RUN_FORCED_PHOTOMETRY or saved is None or not np.all(np.isin(followup['object_id'], saved['object_id']))
+print('The forced photometry will be measured' if run_fit else f'The forced photometry is read from {forced_file}')
+```
+
+For the fit we give `euclid_phot` the source list (`mer_catalog`) from the same Parquet files as in Section 1.
 We read the columns that `euclid_phot` uses for all sources of our circle once, and save them in the `data` directory.
 
 ```{code-cell} ipython3
@@ -770,7 +798,9 @@ MODEL_COLUMNS = ['object_id', 'ra', 'dec', 'flux_vis_psf', 'fluxerr_vis_psf', 'f
                  'point_like_prob', 'det_quality_flag', 'gal_ebv', 'gal_ebv_err']
 
 all_sources_file = f'data/highz_all_sources_{FIELD_RA:g}_{FIELD_DEC:g}_{FIELD_RADIUS:g}.fits'
-if os.path.exists(all_sources_file):
+if not run_fit:
+    all_sources = None
+elif os.path.exists(all_sources_file):
     all_sources = Table.read(all_sources_file)
 else:
     # A box around the circle, with a margin for the fields of the candidates at its edge.
@@ -780,7 +810,8 @@ else:
               & (pc.field('ra') < FIELD_RA + margin / np.cos(np.radians(FIELD_DEC))))
     all_sources = read_hats_circle(MAIN_CATALOG, MODEL_COLUMNS, FIELD_RA, FIELD_DEC, margin, in_box)
     all_sources.write(all_sources_file)
-print(f'{len(all_sources)} MER sources')
+if run_fit:
+    print(f'{len(all_sources)} MER sources')
 ```
 
 The next function selects the sources of one field from this table, and adds the columns that `euclid_phot` expects in a source list.
@@ -850,39 +881,38 @@ def measure_field(ra, dec):
     return None
 ```
 
-Each field takes about half a minute the first time, and a few seconds when its images are in the local cache.
-We follow up all candidates, ordered by redshift.
-
-```{code-cell} ipython3
-followup = candidates[np.argsort(candidates['z_phot'])[::-1]]
-followup['object_id', 'ra', 'dec', 'z_phot', 'mag_h', 'chi2_galaxy', 'chi2_star'].pprint_all()
-
-fields = [measure_field(source['ra'], source['dec']) for source in followup]
-```
-
+Each field takes two to three minutes the first time, and a few seconds when its images and PSF models are in the local cache.
 The result of each field is a table with one row per MER source.
-We take the row of the candidate, and add its forced fluxes to the table of the candidates.
+We take the row of the candidate, and add its forced fluxes (in μJy) to the table of the candidates.
+Without the fit, we copy the saved fluxes of the candidates instead.
 
 ```{code-cell} ipython3
-FORCED_BANDS = ['VIS', 'Y', 'J', 'H', 'IRAC1', 'IRAC2']
-for band in FORCED_BANDS:
-    followup[f'forced_flux_{band}'] = np.nan
-    followup[f'forced_error_{band}'] = np.nan
+for column in forced_columns:
+    followup[column] = np.nan
 
-for row, field in zip(followup, fields):
-    photometry = field.to_table(ebv=None) if field is not None else None
-    match = photometry[photometry['object_id'] == row['object_id']] if field is not None else []
-    if len(match) == 0:
-        # The fit failed, or it dropped the source, for example at the edge of a mask.
-        print(f"{row['object_id']} has no forced photometry")
-        continue
-    for band in FORCED_BANDS:
-        if f'flux_{band}_ujy' in match.colnames:
-            row[f'forced_flux_{band}'] = match[f'flux_{band}_ujy'][0]
-            row[f'forced_error_{band}'] = match[f'flux_err_{band}_ujy'][0]
+if run_fit:
+    fields = [measure_field(source['ra'], source['dec']) for source in followup]
+    for row, field in zip(followup, fields):
+        photometry = field.to_table(ebv=None) if field is not None else None
+        match = photometry[photometry['object_id'] == row['object_id']] if field is not None else []
+        if len(match) == 0:
+            # The fit failed, or it dropped the source, for example at the edge of a mask.
+            print(f"{row['object_id']} has no forced photometry")
+            continue
+        for band in FORCED_BANDS:
+            if f'flux_{band}_ujy' in match.colnames:
+                row[f'forced_flux_{band}'] = match[f'flux_{band}_ujy'][0]
+                row[f'forced_error_{band}'] = match[f'flux_err_{band}_ujy'][0]
+else:
+    saved_index = {object_id: index for index, object_id in enumerate(saved['object_id'])}
+    saved_rows = saved[[saved_index[object_id] for object_id in followup['object_id']]]
+    for column in forced_columns:
+        followup[column] = saved_rows[column]
 
 if not np.any(np.isfinite(followup['forced_flux_H'])):
     raise RuntimeError('The forced photometry failed for all candidates: see the messages above.')
+if run_fit:
+    followup[['object_id', 'ra', 'dec'] + forced_columns].write(forced_file, overwrite=True)
 
 print('S/N of the forced fluxes')
 print('object_id            ' + ''.join(f'{band:>8s}' for band in FORCED_BANDS))
@@ -929,13 +959,15 @@ for index, row in enumerate(followup):
 ```
 
 Now we apply the cuts of Section 4 to the fits with IRAC.
+A candidate without IRAC photometry has nothing new to test it with, so it does not count as passing.
 We do not add a cut on the forced $I_E$ flux, although the forced photometry detects several candidates in $I_E$ (it uses all the pixels of the source model, so it is more sensitive than the small aperture of the catalog).
 The $I_E$ band extends to 0.9 μm, so a galaxy at z = 6 to 6.4 has some flux in it, and the SED fit takes this into account.
 
 ```{code-cell} ipython3
 followup['z_phot_irac'] = results_irac['z_phot']
 followup['has_irac'] = np.isfinite(followup['forced_flux_IRAC1'])
-followup['confirmed'] = ((results_irac['z_phot'] >= Z_HIGH)
+followup['confirmed'] = (followup['has_irac']
+                         & (results_irac['z_phot'] >= Z_HIGH)
                          & (results_irac['chi2_star'] > results_irac['chi2_galaxy'])
                          & (results_irac['p_low'] <= P_LOW_MAX))
 # Total H magnitude, from the forced photometry.
@@ -944,6 +976,45 @@ followup['mag_h_total'] = abmag(followup['forced_flux_H'])
 print(f"{followup['has_irac'].sum()} of {len(followup)} candidates have IRAC photometry")
 print(f"{followup['confirmed'].sum()} of {len(followup)} candidates still pass all cuts:")
 print(followup['object_id', 'z_phot', 'z_phot_irac', 'mag_h_total'][followup['confirmed']])
+```
+
+To inspect the candidates we need their images.
+`euclid_phot` downloads a small cutout of each mosaic and keeps it in its local cache, where the fit above, if it ran, has already put them.
+
+```{code-cell} ipython3
+def field_images(position):
+    """Image cutouts of one field in the Euclid bands and IRAC channels 1 and 2.
+
+    Parameters
+    ----------
+    position : tuple of float
+        Center of the field (ra, dec) in degrees. The side of the field is ``FOLLOWUP_SIZE``.
+
+    Returns
+    -------
+    dict
+        The image and its WCS for each band of ``FORCED_BANDS``. A band without an image is missing.
+    """
+    ra, dec = position
+    images = {}
+    try:
+        mosaics = ep.discover_mer_mosaics(ra, dec, FOLLOWUP_SIZE / 2 / 3600)
+        for band in ['VIS', 'Y', 'J', 'H']:
+            cutout = ep.fetch_cutout(band, ra, dec, FOLLOWUP_SIZE, products=mosaics)
+            images[band] = (cutout.data, cutout.wcs)
+        for band in ['IRAC1', 'IRAC2']:
+            cutout = ep.irac.fetch_irac_mosaic(ra, dec, band, size_arcsec=FOLLOWUP_SIZE, mosaic_backend='dawn',
+                                               data_root=ep.get_data_dir() / 'irac').cutout
+            images[band] = (cutout.data_ujy, cutout.wcs)
+    except Exception as error:
+        print(f'Images at ({ra:.4f}, {dec:.4f}): {sorted(images)} only: {error}')
+    return images
+
+
+# Four fields at a time: most of the time is spent waiting for the image services.
+with warnings.catch_warnings(), ThreadPoolExecutor(4) as pool:
+    warnings.simplefilter('ignore')
+    stamps = list(pool.map(field_images, zip(followup['ra'], followup['dec'])))
 ```
 
 For each candidate we plot image stamps in the Euclid and IRAC bands, the two SED fits, and the two p(z).
@@ -955,16 +1026,14 @@ stamp_labels = {'VIS': '$I_E$', 'Y': '$Y_E$', 'J': '$J_E$', 'H': '$H_E$', 'IRAC1
 
 fig = plt.figure(figsize=(17, 2.7 * len(followup)), layout='constrained')
 grid = fig.add_gridspec(len(followup), 10, width_ratios=[1] * 6 + [0.25, 3.2, 0.15, 2])
-for row_index, (row, field) in enumerate(zip(followup, fields)):
-    # Image stamps. A band that was not measured is left empty.
+for row_index, (row, images) in enumerate(zip(followup, stamps)):
+    # Image stamps. A band without an image is left empty.
     for column, band in enumerate(FORCED_BANDS):
         ax = fig.add_subplot(grid[row_index, column])
-        try:
-            images = field.image_set(band)
-        except (AttributeError, ValueError, KeyError):
+        if band not in images:
             ax.axis('off')
             continue
-        show_stamp(ax, images['data'], images['wcs'], row['ra'], row['dec'], STAMP_SIZE, stamp_labels[band])
+        show_stamp(ax, *images[band], row['ra'], row['dec'], STAMP_SIZE, stamp_labels[band])
         if column == 0:
             ax.set_ylabel(f"{row['object_id']}", fontsize=8, color='crimson' if row['confirmed'] else 'black')
 
@@ -1176,7 +1245,7 @@ To go further, you can use a larger search circle (IRAC covers about half of EDF
 
 ## About This Notebook
 
-**Last updated:** 12 November 2026
+**Last updated:** 9 December 2026
 
 This notebook was written and contributed by its authors.
 When last checked, it ran without error in an environment set up with the install instructions above.
@@ -1190,6 +1259,6 @@ This tutorial uses Euclid DR1 data products distributed by the NASA/IPAC Infrare
 Euclid is a European Space Agency mission with contributions from NASA.
 The Spitzer/IRAC mosaics are from the Cosmic Dawn Survey.
 
-This notebook uses the Python packages NumPy, Matplotlib, Astropy, PyArrow, astropy-healpix, eazy-py, Tractor and euclid_phot.
+This notebook uses the Python packages NumPy, Matplotlib, Astropy, pandas, PyArrow, astropy-healpix, eazy-py, Tractor and euclid_phot.
 
 The AI assistant Claude (Anthropic) was used to draft the notebook.

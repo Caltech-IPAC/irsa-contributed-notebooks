@@ -27,6 +27,8 @@ downloaded_hdf5_files/
 *.pdf
 *.png
 *.gif
+# The forced photometry saved with the Euclid high-redshift notebook, which takes about 30 minutes to measure.
+!notebooks/euclid/code_src/euclid_highz_forced_photometry.ecsv
 
 # Tests and reports
 htmlcov/
