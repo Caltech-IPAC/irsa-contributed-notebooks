@@ -11,6 +11,7 @@ kernelspec:
   name: python3
 authors:
   - name: Shoubaneh Hemmati
+  - name: Zahra Sattari
 ---
 
 # Selecting z > 6 galaxy candidates in Euclid DR1
