@@ -11,6 +11,7 @@ kernelspec:
   name: python3
 authors:
   - name: ENSCI
+    url: https://euclid.caltech.edu/
   - name: Shoubaneh Hemmati
   - name: Zahra Sattari
 ---
