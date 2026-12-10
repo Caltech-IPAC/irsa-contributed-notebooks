@@ -54,7 +54,7 @@ Euclid observes three Euclid Deep Fields: North (EDF-N), South (EDF-S), and Forn
 We use a circle of 0.25 degree radius (0.2 square degrees) in EDF-N, the field with deep HSC data in DR1.
 
 **Data access.** The catalog is read from the HATS Parquet files that IRSA keeps in an AWS S3 bucket. Access is free and needs no account. The selected rows are saved to a local file, so they are downloaded only once.
-The images are read by the `euclid_phot` package of the [Euclid forced photometry](forced_photometry/README.md) notebooks, which downloads small cutouts from IRSA and keeps them in a local cache.
+The images are read by the `euclid_phot` package of the [Euclid forced photometry](forced_photometry/euclid-forced-photometry.md) notebooks, which downloads small cutouts from IRSA and keeps them in a local cache.
 EAZY downloads its templates and filter curves (about 200 MB) the first time it is used.
 
 **Workflow.** The notebook has these sections:
@@ -751,7 +751,7 @@ They also show that Spitzer/IRAC fluxes at 3.6 and 4.5 μm are needed to separat
 The DR1 catalog has columns for IRAC fluxes, but they are empty in this release.
 We measure them with forced photometry, using the `euclid_phot` package: it fits a model of every source in a small field to the pixels of each image, with the positions and shapes fixed and only the fluxes free.
 Sources that are blended in the IRAC images, which have a PSF of about 2 arcsec, are fit together.
-See the [forced photometry notebooks](forced_photometry/README.md) for the method.
+See the [forced photometry notebooks](forced_photometry/euclid-forced-photometry.md) for the method.
 
 Two settings matter for dropouts:
 
