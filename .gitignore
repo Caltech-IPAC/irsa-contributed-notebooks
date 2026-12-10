@@ -1,6 +1,7 @@
 # Directories created by notebooks to store data, results, etc.
 # "data" dir to store any data that is downloaded or otherwise needs to be made available to the notebook
-data/
+# (its contents are ignored, not the directory, so that a file in it can be excepted below)
+**/data/*
 # "output" dir used to store results, figures, logs, etc.
 output/
 # "cache" dir is created by nway in the forced photometry notebook. ignore it and any other "cache" directory
@@ -28,7 +29,7 @@ downloaded_hdf5_files/
 *.png
 *.gif
 # The forced photometry saved with the Euclid high-redshift notebook, which takes about 30 minutes to measure.
-!notebooks/euclid/code_src/euclid_highz_forced_photometry.ecsv
+!notebooks/euclid/data/euclid_highz_forced_photometry.ecsv
 
 # Tests and reports
 htmlcov/

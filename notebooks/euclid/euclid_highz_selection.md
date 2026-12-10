@@ -770,7 +770,7 @@ The fluxes in the Euclid bands are the same in both.
 This is accurate enough here, where the question is whether a candidate is one or two magnitudes brighter in IRAC than in $H_E$.
 
 The fit takes two to three minutes per field the first time, about half an hour for our candidates.
-The fluxes we measured are therefore saved with this notebook, in `code_src/euclid_highz_forced_photometry.ecsv`, and the notebook reads them from this file.
+The fluxes we measured are therefore saved with this notebook, in `data/euclid_highz_forced_photometry.ecsv`, and the notebook reads them from this file.
 It runs the fit only when you set `RUN_FORCED_PHOTOMETRY = True` in Section 1, or when the file does not have all the candidates, because you changed the search circle or the cuts. The fit then runs for all the candidates, at two to three minutes each, and the new fluxes replace the file.
 
 We follow up all candidates, ordered by redshift.
@@ -781,7 +781,7 @@ followup['object_id', 'ra', 'dec', 'z_phot', 'mag_h', 'chi2_galaxy', 'chi2_star'
 
 FORCED_BANDS = ['VIS', 'Y', 'J', 'H', 'IRAC1', 'IRAC2']
 forced_columns = [f'forced_{kind}_{band}' for band in FORCED_BANDS for kind in ('flux', 'error')]
-forced_file = 'code_src/euclid_highz_forced_photometry.ecsv'
+forced_file = 'data/euclid_highz_forced_photometry.ecsv'
 
 saved = Table.read(forced_file) if os.path.exists(forced_file) else None
 run_fit = RUN_FORCED_PHOTOMETRY or saved is None or not np.all(np.isin(followup['object_id'], saved['object_id']))
