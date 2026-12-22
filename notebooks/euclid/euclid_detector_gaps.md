@@ -61,7 +61,7 @@ the DR1 MER catalogue and SPE line catalogue, queried with IRSA's TAP service. N
 6. Plot the examples, with all of their exposures.
 7. Check your own object.
 
-**Runtime.** Two to three minutes, depending on the load on the IRSA servers. The time is spent in the catalogue queries in section 2 and in reading the spectra from the cloud.
+**Runtime.** About three minutes, depending on the load on the IRSA servers. The time is spent in the catalogue queries in section 2 and in reading the spectra from the cloud.
 
 ## Imports
 
