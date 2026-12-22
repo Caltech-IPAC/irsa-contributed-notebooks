@@ -19,7 +19,7 @@ authors:
 
 - Find the 1D spectrum of an object in each individual exposure in the Euclid DR1 combined-spectra files, read directly from IRSA's cloud copy.
 - Tell, for each exposure, whether a line of a given wavelength falls on a detector, in the gap between two NISP detectors, or off the detector, and measure its distance to the nearest detector edge in pixels.
-- Measure the gaps between the NISP detectors from the detector WCS, and apply all of this to Hα emitters from the SPE catalogue, or to your own object.
+- Measure the gaps between the NISP detectors from the detector WCS, and apply all of this to five example Hα emitters, or to your own object.
 
 ## Introduction
 
@@ -50,19 +50,18 @@ Wavelengths where no pixel of that exposure contributes have `VAR = 0` and the `
 Shorter no-data runs elsewhere are masked pixels (bad pixels, cosmic rays, ...), not detector edges.
 
 **Data used.** The Euclid DR1 SIR combined spectra and science frames, read from IRSA's cloud copy on AWS (`s3://nasa-irsa-euclid-dr1`);
-the DR1 MER catalogue and SPE line and redshift catalogues, queried with IRSA's TAP service. Nothing needs to be downloaded in advance.
+the DR1 MER catalogue and SPE line catalogue, queried with IRSA's TAP service. Nothing needs to be downloaded in advance.
 
 **Workflow.** The notebook has these sections:
-1. Inputs.
-2. Find Hα emitters in part of one tile, and see how the NISP detectors cover the tile.
-3. Read the per-exposure spectra of a random sample of emitters.
+1. Inputs: five example Hα emitters.
+2. Look up the examples, and see where they fall on the NISP detectors in one exposure.
+3. Read their per-exposure spectra.
 4. Measure the detector gaps and find the detector edges in a spectrum.
 5. Classify the line position in each exposure.
-6. Examples: five Hα emitters, with all of their exposures.
-7. Results for the random sample, and a check against the SPE catalogue.
-8. Check your own object.
+6. Plot the examples, with all of their exposures.
+7. Check your own object.
 
-**Runtime.** About four minutes. Most of the time is spent in the query of the SPE line catalogue in section 2.
+**Runtime.** Two to three minutes, depending on the load on the IRSA servers. The time is spent in the catalogue queries in section 2 and in reading the spectra from the cloud.
 
 ## Imports
 
@@ -77,7 +76,6 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import s3fs
 from astropy.io import fits
-from astropy.table import Table
 from astropy.wcs import WCS
 from astroquery.ipac.irsa import Irsa
 from concurrent.futures import ThreadPoolExecutor
@@ -87,117 +85,56 @@ fs = s3fs.S3FileSystem(anon=True)   # anonymous access to the public IRSA bucket
 
 ## 1. Inputs
 
+Five Hα emitters from one DR1 wide-survey tile (102028159) illustrate the different cases. They have a secure SPE redshift and a strong Hα line (S/N > 12),
+and were chosen by eye so that the line is visible in the spectra. To look at a different object, go to section 7.
+
 ```{code-cell} ipython3
-TILE_ID = 102028159        # a DR1 wide-survey tile
-SNR_MIN = 5                # minimum S/N of the SPE H-alpha line (Gaussian fit)
-Z_PROB_MIN = 0.99          # minimum probability of the SPE redshift
-N_SAMPLE = 40              # number of random H-alpha emitters for the statistics in section 7
-SEED = 42
+EXAMPLES = {  # MER object_id: what it illustrates
+    -432264858417519146: 'H-alpha on a detector in every exposure',
+    -433245544416513843: 'trace runs off its detector in one exposure',
+    -432639167415754523: 'two detectors: line close to the gap',
+    -432363382416243092: 'two detectors: line farther from the gap',
+    -432457512416645747: 'line in the gap in one exposure',
+}
 HALF_WINDOW = 27.0         # half-width of the interval around the line to check [A] (compare LSF_SIG in each exposure's header)
+OBSID_SHOW = '2735'        # the observation whose detector footprints are drawn in section 2
 ```
 
-## 2. Find Hα emitters in part of the tile
+## 2. The examples and the detector footprints
 
-First, the IRSA table `euclid.objectid_spectrafile_association_dr1` lists every object with a spectrum in the tile,
-with the combined-spectra file (`path`) and HDU of its combined spectrum.
-We get their coordinates from the MER catalogue. The MER and SPE catalogues are held in a different database from the association table,
-so we cannot join to it directly. Instead we upload the list of object IDs and join on it (TAP upload).
-
-To keep this tutorial fast, we look for Hα emitters only in the **south-east quarter** of the tile (`REGION`). The SPE query below is the slowest step,
-and restricting it to a quarter of the objects also keeps the load on the IRSA servers low. Any other quarter, or the whole tile, works the same way, but the query takes longer.
-The examples in section 6 come from this quarter.
+Three small catalogue queries, each by object ID:
+- `euclid.objectid_spectrafile_association_dr1` gives the combined-spectra file (`path`) and the HDU of each object's combined spectrum;
+- the MER catalogue gives the coordinates;
+- the SPE line catalogue gives the Hα line of the best redshift solution (`spe_rank = 0`): `spe_line_central_wl_gf` is its observed (vacuum) wavelength,
+  and `spe_line_n_dith` is the number of exposures contributing to it.
 
 ```{code-cell} ipython3
-objects = Irsa.query_tap(f'''
-    SELECT objectid, path, hdu FROM euclid.objectid_spectrafile_association_dr1
-    WHERE path LIKE '%/SIR_COMBINED_SPECTRA/{TILE_ID}/%' ''').to_table()
-print(f'{len(objects)} objects with spectra in tile {TILE_ID}')
+id_list = ','.join(map(str, EXAMPLES))
+files = Irsa.query_tap(f'''
+    SELECT objectid AS object_id, path, hdu FROM euclid.objectid_spectrafile_association_dr1
+    WHERE objectid IN ({id_list})''').to_table().to_pandas()
+coords = Irsa.query_tap(f'''
+    SELECT object_id, ra, dec FROM euclid_dr1_mer_catalogue_wide_survey
+    WHERE object_id IN ({id_list})''').to_table().to_pandas()
+lines = Irsa.query_tap(f'''
+    SELECT object_id, spe_line_central_wl_gf, spe_line_snr_gf, spe_line_n_dith
+    FROM euclid_dr1_spectro_line_features_spe_line_features_wide_survey
+    WHERE spe_rank = 0 AND spe_line_name = 'Halpha' AND object_id IN ({id_list})''').to_table().to_pandas()
+lines = lines.rename(columns={'spe_line_central_wl_gf': 'halpha_A'})
 
-ids = Table({'object_id': np.unique(objects['objectid'])})
-coords = Irsa.tap.run_sync('''
-    SELECT m.object_id, m.ra, m.dec FROM euclid_dr1_mer_catalogue_wide_survey AS m
-    JOIN TAP_UPLOAD.ids AS u ON m.object_id = u.object_id''', uploads={'ids': ids}).to_table().to_pandas()
-
-ra_mid, dec_mid = coords['ra'].median(), coords['dec'].median()
-REGION = dict(ra_min=ra_mid, ra_max=coords['ra'].max(), dec_min=coords['dec'].min(), dec_max=dec_mid)   # south-east quarter
-in_region = coords['ra'].between(REGION['ra_min'], REGION['ra_max']) & coords['dec'].between(REGION['dec_min'], REGION['dec_max'])
-print(f"{in_region.sum()} of them in the south-east quarter")
+objects = files.merge(coords, on='object_id').merge(lines, on='object_id').set_index('object_id').loc[list(EXAMPLES)]
+objects.insert(0, 'example', range(1, len(objects) + 1))
+objects[['example', 'ra', 'dec', 'halpha_A', 'spe_line_snr_gf', 'spe_line_n_dith', 'hdu']]
 ```
 
-Now the SPE catalogues. We keep the best redshift solution (`spe_rank = 0`) and its Hα line, with:
-- S/N > `SNR_MIN`;
-- a reliable redshift, `spe_z_prob` > `Z_PROB_MIN` (from the SPE galaxy-candidates table);
-- an emission line, `spe_line_ew_gf` < 0 (emission lines have negative equivalent widths in this catalogue).
+### NISP detector footprints
 
-S/N alone is not enough. The highest-S/N entries include bright-continuum sources where the fitted "line" is not a clear emission line.
-
-In the output, `spe_line_central_wl_gf` is the observed (vacuum) wavelength of the line, and `spe_line_n_dith` is the number of exposures contributing to it.
-
-We query the line table first and then look up the redshifts of the matches only, which is lighter than joining the two tables. The first query takes about two minutes.
-
-```{code-cell} ipython3
-region_ids = Table({'object_id': coords.loc[in_region, 'object_id'].values})
-
-# step 1: H-alpha emission lines with S/N > SNR_MIN (best redshift solution)
-lines = Irsa.tap.run_sync(f'''
-    SELECT l.object_id, l.spe_line_central_wl_gf, l.spe_line_snr_gf, l.spe_line_ew_gf, l.spe_line_n_dith
-    FROM euclid_dr1_spectro_line_features_spe_line_features_wide_survey AS l
-    JOIN TAP_UPLOAD.ids AS u ON l.object_id = u.object_id
-    WHERE l.spe_rank = 0 AND l.spe_line_name = 'Halpha' AND l.spe_line_snr_gf > {SNR_MIN} AND l.spe_line_ew_gf < 0''',
-    uploads={'ids': region_ids}).to_table().to_pandas()
-
-# step 2: keep those with a reliable redshift (a much smaller upload)
-redshifts = Irsa.tap.run_sync(f'''
-    SELECT g.object_id, g.spe_z, g.spe_z_prob
-    FROM euclid_dr1_spectro_z_spe_galaxy_candidates_wide_survey AS g
-    JOIN TAP_UPLOAD.ids AS u ON g.object_id = u.object_id
-    WHERE g.spe_rank = 0 AND g.spe_z_prob > {Z_PROB_MIN}''',
-    uploads={'ids': Table({'object_id': lines['object_id'].values})}).to_table().to_pandas()
-
-halpha = lines.merge(redshifts, on='object_id')
-halpha = halpha.merge(objects.to_pandas(), left_on='object_id', right_on='objectid').drop(columns='objectid')
-print(f'{len(halpha)} H-alpha emitters (S/N > {SNR_MIN}, spe_z_prob > {Z_PROB_MIN}, emission) in the south-east quarter')
-
-halpha = halpha.sort_values('object_id', ignore_index=True)    # TAP returns rows in no fixed order
-sample = halpha.sample(N_SAMPLE, random_state=SEED).reset_index(drop=True)
-emitters = halpha.merge(coords, on='object_id')
-sample.head()
-```
-
-All objects with spectra in the tile are shown as small grey points, and the selected Hα emitters in the south-east quarter (outlined) are coloured by redshift.
-
-```{code-cell} ipython3
-fig, ax = plt.subplots(figsize=(7.5, 6.5))
-ax.scatter(coords['ra'], coords['dec'], s=0.5, color='0.75', lw=0, label=f'all objects with spectra ({len(coords)})')
-sc = ax.scatter(emitters['ra'], emitters['dec'], c=emitters['spe_z'], s=14, cmap='viridis', edgecolor='k', lw=0.3,
-                label=f'H-alpha emitters ({len(emitters)})')
-ax.plot([REGION['ra_min'], REGION['ra_max'], REGION['ra_max'], REGION['ra_min'], REGION['ra_min']],
-        [REGION['dec_min'], REGION['dec_min'], REGION['dec_max'], REGION['dec_max'], REGION['dec_min']], color='k', lw=1, ls='--')
-fig.colorbar(sc, ax=ax, label='SPE redshift')
-ax.invert_xaxis()
-ax.set_aspect(1 / np.cos(np.deg2rad(coords['dec'].mean())))
-ax.set_xlabel('RA [deg]')
-ax.set_ylabel('Dec [deg]')
-ax.set_title(f'Tile {TILE_ID}', loc='left')
-ax.legend(loc='upper right', fontsize=8, markerscale=2, framealpha=0.9)
-fig.tight_layout()
-```
-
-The whole tile is covered with spectra. The Hα emitters span redshifts from about 0.8 to 1.9, the range in which Hα falls in the wavelength range of the red grism.
-The small empty patches have no objects with spectra; they are probably masked areas around bright stars.
-
-### NISP detector footprints on the tile
-
-Which detectors cover which part of the tile? The 2D science frames (`SIR_SCIENCE_FRAME`) have one extension per detector (`DET11.SCI` … `DET44.SCI`),
+Where do these objects fall on the detectors? The 2D science frames (`SIR_SCIENCE_FRAME`) have one extension per detector (`DET11.SCI` … `DET44.SCI`),
 each with a standard RA/Dec WCS. Reading only the headers, we can draw the outline of every detector.
 
-The observations covering the tile are listed in the primary header of its combined-spectra files (`OBSIDS`).
+The observations that cover an object are listed in the primary header of its combined-spectra file (`OBSIDS`).
 Each observation has four exposures, one per grism orientation: RGS000 and RGS180, each at a tilt of 0 or ±4°.
-Here we show one exposure: observation 2735, **RGS000 at tilt 0**. It covers most of the south-east quarter.
-No single exposure covers the whole tile; the other observations and orientations fill in the rest, with their detector gaps in different places.
-
-The WCS gives the position of a source's direct (undispersed) image. Its spectrum is a trace about 500 pixels (≈2.5′) long that starts there
-and runs along the dispersion direction (opposite for RGS000 and RGS180). A source inside one detector's outline can therefore still have its trace run into a gap.
+Here we read one exposure: observation `OBSID_SHOW`, **RGS000 at tilt 0**.
 
 ```{code-cell} ipython3
 def primary_header(path):
@@ -207,10 +144,8 @@ def primary_header(path):
     return fits.Header.fromstring(raw[:raw.index('END' + ' ' * 77) + 80])
 
 
-obsids = sorted({o for p in sorted(set(objects['path']))[:3] for o in primary_header(p)['OBSIDS'].split(',')})
-print('observations covering the tile:', obsids)
-
-OBSID_SHOW = '2735'   # the observation to show; it covers the south-east quarter well
+obsids = sorted({o for p in set(objects['path']) for o in primary_header(p)['OBSIDS'].split(',')})
+print('observations covering the examples:', obsids)
 
 footprints, frame_headers = [], {}
 frame = [f for f in fs.ls(f'nasa-irsa-euclid-dr1/dr1/SIR_SCIENCE_FRAME/{OBSID_SHOW}/') if '_RGS000_0_' in f][0]
@@ -221,36 +156,31 @@ with fs.open(frame, 'rb', block_size=2**18) as f:
             corners = WCS(ext.header).all_pix2world([[0, 0], [n1, 0], [n1, n2], [0, n2], [0, 0]], 0)
             footprints.append(dict(det=ext.header['DET_ID'], ra=corners[:, 0], dec=corners[:, 1]))
             frame_headers[ext.header['DET_ID']] = ext.header.copy()   # kept for measuring the gaps in section 4
+```
 
-pad = 0.12
-ra_lim = (coords['ra'].max() + pad, coords['ra'].min() - pad)
-dec_lim = (coords['dec'].min() - pad, coords['dec'].max() + pad)
-fig, ax = plt.subplots(figsize=(8, 7))
-ax.scatter(coords['ra'], coords['dec'], s=0.5, color='0.75', lw=0, label='all objects with spectra')
-sc = ax.scatter(emitters['ra'], emitters['dec'], c=emitters['spe_z'], s=12, cmap='viridis', edgecolor='k', lw=0.2,
-                label='H-alpha emitters')
-ax.plot([REGION['ra_min'], REGION['ra_max'], REGION['ra_max'], REGION['ra_min'], REGION['ra_min']],
-        [REGION['dec_min'], REGION['dec_min'], REGION['dec_max'], REGION['dec_max'], REGION['dec_min']], color='k', lw=1, ls='--')
+The detector outlines, with the five examples numbered as in the table above:
+
+```{code-cell} ipython3
+fig, ax = plt.subplots(figsize=(7.5, 7))
 for fp in footprints:
     ax.plot(fp['ra'], fp['dec'], color='tab:red', lw=1.3)
-    x, y = fp['ra'][:4].mean(), fp['dec'][:4].mean()
-    if min(ra_lim) < x < max(ra_lim) and dec_lim[0] < y < dec_lim[1]:   # label only detectors centred in the view
-        ax.text(x, y, fp['det'], color='tab:red', fontsize=12, weight='bold', ha='center', va='center',
-                bbox=dict(fc='white', ec='none', alpha=0.7, pad=1))
-ax.plot([], [], color='tab:red', label=f'detectors, observation {OBSID_SHOW}, RGS000 tilt 0')
-ax.set_xlim(ra_lim)
-ax.set_ylim(dec_lim)
-ax.set_aspect(1 / np.cos(np.deg2rad(coords['dec'].mean())))
+    ax.text(fp['ra'][:4].mean(), fp['dec'][:4].mean(), fp['det'], color='tab:red', fontsize=12, weight='bold', ha='center', va='center')
+ax.scatter(objects['ra'], objects['dec'], s=25, color='k', zorder=3)
+for obj in objects.itertuples():
+    ax.annotate(str(obj.example), (obj.ra, obj.dec), xytext=(5, 4), textcoords='offset points', fontsize=11, weight='bold')
+ax.invert_xaxis()
+ax.set_aspect(1 / np.cos(np.deg2rad(objects['dec'].mean())))
 ax.set_xlabel('RA [deg]')
 ax.set_ylabel('Dec [deg]')
-ax.set_title(f'Tile {TILE_ID}: NISP detector footprints (labels: DET_ID)', loc='left')
-fig.colorbar(sc, ax=ax, label='SPE redshift', shrink=0.8)
-ax.legend(loc='upper right', fontsize=8, markerscale=2, framealpha=0.9)
+ax.set_title(f'NISP detectors (labels: DET_ID), observation {OBSID_SHOW}, RGS000 tilt 0', loc='left')
 fig.tight_layout()
 ```
 
-The south-east quarter (dashed) falls mostly on detectors 34 and 44 in this exposure, with the gap between them running diagonally across it.
-Sources near that gap are the ones whose traces may cross it. In other exposures the detectors are shifted, so the same sources can land elsewhere.
+In this exposure the direct images of all five examples fall on detector 34, and example 3 lies close to the gap between detectors 34 and 44.
+
+The WCS gives the position of a source's direct (undispersed) image. Its spectrum is a trace about 500 pixels (≈2.5′) long that starts there
+and runs along the dispersion direction (opposite for RGS000 and RGS180). A source inside one detector's outline can therefore still have its trace run into a gap.
+In the other exposures the detectors are shifted, so the same sources land elsewhere, with the gaps in different places.
 
 +++
 
@@ -281,15 +211,16 @@ def read_object(path, hdu):
     return combined, exposures
 
 
-with ThreadPoolExecutor(8) as pool:
-    spectra = list(pool.map(lambda r: read_object(r[0], int(r[1])), zip(sample['path'], sample['hdu'])))
-print(f'{sum(len(ex) for _, ex in spectra)} exposure spectra for {len(spectra)} objects')
+
+with ThreadPoolExecutor(len(objects)) as pool:   # read the objects in parallel
+    spectra = dict(zip(objects.index, pool.map(read_object, objects['path'], map(int, objects['hdu']))))
+print(f'{sum(len(exposures) for _, exposures in spectra.values())} exposure spectra for {len(spectra)} objects')
 ```
 
 Each exposure's header records the detector(s) and grism:
 
 ```{code-cell} ipython3
-header, spec = next(iter(spectra[0][1].values()))
+header, spec = next(iter(spectra[objects.index[0]][1].values()))
 {k: header.get(k) for k in ['EXTNAME', 'PTGID', 'DET_ID', 'DET_ID_2', 'GWA_POS', 'GWA_TILT', 'LSF_SIG', 'EXPTIME']}
 ```
 
@@ -332,17 +263,17 @@ for row in (1, 2, 3):
 
 print(f'gap between detectors along the dispersion, observation {OBSID_SHOW} [pixels ~ bins]:')
 for pair, g in GAP_BINS.items():
-    print(f'  {pair}: {g:4d} px  ({g * 13.4:5.0f} A)' + ('   <- crossed in examples 6.3 and 6.5' if pair == '34/44' else ''))
+    print(f'  {pair}: {g:4d} px  ({g * 13.4:5.0f} A)')
 ```
 
 The gaps between detector rows 1 and 2 and between rows 3 and 4 are ≈350–357 pixels, while the gaps between rows 2 and 3 are ≈305–308 pixels.
 
 **Check against the spectra.** In a spectrum whose trace crosses a gap and has data on both sides, the gap appears as a no-data run fully inside the spectrum.
-We compare its length with the gap measured above, for all such spectra read in section 3.
+We compare its length with the gap measured above, for all such spectra among the examples.
 
 ```{code-cell} ipython3
 check = []
-for obj, (combined, exposures) in zip(sample.itertuples(), spectra):
+for object_id, (combined, exposures) in spectra.items():
     for ptgid, (header, spec) in exposures.items():
         if header.get('DET_ID_2', -1) is None or header.get('DET_ID_2', -1) < 0:
             continue
@@ -350,15 +281,16 @@ for obj, (combined, exposures) in zip(sample.itertuples(), spectra):
         inner = [b - a + 1 for a, b in runs if a > 0 and b < len(spec) - 1 and b - a + 1 >= 250]
         if inner:
             pair = '/'.join(map(str, sorted([header['DET_ID'], header['DET_ID_2']])))
-            check.append(dict(object_id=obj.object_id, PTGID=ptgid, pair=pair, no_data_run_bins=max(inner), gap_from_wcs_px=GAP_BINS[pair]))
-check = pd.DataFrame(check, columns=['object_id', 'PTGID', 'pair', 'no_data_run_bins', 'gap_from_wcs_px'])
+            check.append(dict(example=objects.loc[object_id, 'example'], PTGID=ptgid, pair=pair,
+                              no_data_run_bins=max(inner), gap_from_wcs_px=GAP_BINS[pair]))
+check = pd.DataFrame(check, columns=['example', 'PTGID', 'pair', 'no_data_run_bins', 'gap_from_wcs_px'])
 check['difference'] = check['no_data_run_bins'] - check['gap_from_wcs_px']
 check
 ```
 
-The no-data runs agree with the WCS gaps to within a few bins. The small differences come from the trace tilt, the resampling onto the wavelength grid,
-and pixels masked at the detector edges. A run that is much longer than the gap contains masked or unextracted pixels next to the gap.
-We allow for the small differences with a tolerance `GAP_TOL`.
+For examples 3 and 4 the no-data run agrees with the WCS gap to within two bins. Small differences like these come from the trace tilt,
+the resampling onto the wavelength grid, and pixels masked at the detector edges. We allow for them with a tolerance `GAP_TOL`.
+For example 5 the run is 22 bins longer than the gap: it contains masked or unextracted pixels next to the gap.
 
 ### 4.2 Finding the edges
 
@@ -496,67 +428,35 @@ def classify(header, spec, band, wavelength, half_window=HALF_WINDOW):
     return dict(out, line_status=status, window_vs_edge=window)
 
 
-rows = []
-for obj, (combined, exposures) in zip(sample.itertuples(), spectra):
+
+def classify_object(object_id, wavelength, combined, exposures, half_window=HALF_WINDOW):
+    # Return one row per exposure: where `wavelength` falls in that exposure's spectrum.
     band = np.flatnonzero(combined['NDITH'] > 0)[[0, -1]]
-    for ptgid, (header, spec) in exposures.items():
-        rows.append(dict(object_id=obj.object_id, PTGID=ptgid, grism=header['GWA_POS'], tilt=header['GWA_TILT'],
-                         DET_ID=header['DET_ID'], DET_ID_2=header.get('DET_ID_2', -1),
-                         halpha_A=round(obj.spe_line_central_wl_gf, 1),
-                         spe_line_n_dith=obj.spe_line_n_dith,
-                         **classify(header, spec, band, obj.spe_line_central_wl_gf)))
-results = pd.DataFrame(rows)
-pd.set_option('display.max_rows', 30, 'display.width', 250)
-results
+    rows = []
+    for ptgid, (header, spec) in sorted(exposures.items()):
+        rows.append(dict(object_id=object_id, PTGID=ptgid, grism=header['GWA_POS'], tilt=header['GWA_TILT'],
+                         DET_ID=header['DET_ID'], DET_ID_2=header.get('DET_ID_2', -1), line_A=round(wavelength, 1),
+                         **classify(header, spec, band, wavelength, half_window)))
+    return pd.DataFrame(rows)
 ```
 
-## 6. Examples
+Applied to the Hα line of the five examples, in all of their exposures:
 
-Five Hα emitters from the south-east quarter show the different cases. They were chosen by eye among the cleanest emitters, so the line is visible.
-Each figure shows **all the exposures of one object**:
+```{code-cell} ipython3
+results = pd.concat([classify_object(obj.Index, obj.halpha_A, *spectra[obj.Index]) for obj in objects.itertuples()], ignore_index=True)
+results.insert(0, 'example', results['object_id'].map(objects['example']))
+pd.set_option('display.max_rows', 40, 'display.width', 250)
+results[['example', 'PTGID', 'DET_ID', 'DET_ID_2', 'line_A', 'line_status', 'dist_blue_edge_px', 'dist_red_edge_px', 'window_vs_edge']]
+```
 
-1. the line falls on a detector in every exposure;
-2. the trace runs off its detector in some exposures, which can take the line off the detector;
-3. the trace spans two detectors, with the line on a detector close to the gap;
-4. the trace spans two detectors, with the line farther from the gap;
-5. the line falls in the gap between two detectors in one exposure.
+## 6. Plot the examples
 
-In each panel:
+Each figure shows **all the exposures of one object**. In each panel:
 - **blue line:** the object's combined spectrum, where the line is clear;
 - **black line:** the spectrum from that exposure;
 - **grey shading:** dark for the gap, mid for off the detector, light for other masked bins;
 - **red:** the Hα line and ± `HALF_WINDOW`;
 - **arrows:** the distance from the line to the nearest detector edge on each side.
-
-```{code-cell} ipython3
-EXAMPLES = {  # object_id: description
-    -432264858417519146: 'H-alpha on a detector in every exposure',
-    -433245544416513843: 'trace runs off its detector in one exposure',
-    -432639167415754523: 'two detectors: line close to the gap',
-    -432363382416243092: 'two detectors: line farther from the gap',
-    -432457512416645747: 'line in the gap in one exposure',
-}
-
-id_list = ','.join(map(str, EXAMPLES))
-ex_files = Irsa.query_tap(f"SELECT objectid, path, hdu FROM euclid.objectid_spectrafile_association_dr1 WHERE objectid IN ({id_list})").to_table().to_pandas()
-ex_lines = Irsa.query_tap(f"SELECT object_id, spe_line_central_wl_gf FROM euclid_dr1_spectro_line_features_spe_line_features_wide_survey "
-                          f"WHERE spe_rank = 0 AND spe_line_name = 'Halpha' AND object_id IN ({id_list})").to_table()
-ex_wl = dict(zip(ex_lines['object_id'], ex_lines['spe_line_central_wl_gf']))
-ex_spectra = {r.objectid: read_object(r.path, int(r.hdu)) for r in ex_files.itertuples()}
-
-ex_rows = []
-for obj in EXAMPLES:
-    combined, exposures = ex_spectra[obj]
-    band = np.flatnonzero(combined['NDITH'] > 0)[[0, -1]]
-    for ptgid, (header, spec) in sorted(exposures.items()):
-        ex_rows.append(dict(object_id=obj, PTGID=ptgid, grism=header['GWA_POS'], tilt=header['GWA_TILT'],
-                            DET_ID=header['DET_ID'], DET_ID_2=header.get('DET_ID_2', -1), halpha_A=round(ex_wl[obj], 1),
-                            **classify(header, spec, band, ex_wl[obj])))
-examples = pd.DataFrame(ex_rows)
-examples[['object_id', 'PTGID', 'DET_ID', 'DET_ID_2', 'halpha_A', 'line_status', 'dist_blue_edge_px', 'dist_red_edge_px', 'window_vs_edge']]
-```
-
-+++
 
 Two plotting functions: `plot_exposure` draws one exposure's spectrum with its detector edges, the line and the distances, and `plot_object` draws all the exposures of one object.
 
@@ -581,8 +481,8 @@ def plot_exposure(ax, res, header, spec, combined):
             color='tab:blue', alpha=0.8, label='combined')
     sig = np.asarray(spec['SIGNAL'], float)
     ax.plot(wl, np.where(nodata, np.nan, sig), drawstyle='steps-mid', lw=0.6, color='k', label='this exposure')
-    ax.axvspan(res.halpha_A - HALF_WINDOW, res.halpha_A + HALF_WINDOW, color='tab:red', alpha=0.3, lw=0)
-    ax.axvline(res.halpha_A, color='tab:red', lw=1)
+    ax.axvspan(res.line_A - HALF_WINDOW, res.line_A + HALF_WINDOW, color='tab:red', alpha=0.3, lw=0)
+    ax.axvline(res.line_A, color='tab:red', lw=1)
 
     values = np.r_[sig[~nodata], np.asarray(combined['SIGNAL'])[comb_good]]
     lo, hi = np.percentile(values, [1, 99.8])
@@ -592,12 +492,12 @@ def plot_exposure(ax, res, header, spec, combined):
     for edge, dist in [(res.edge_blue_A, res.dist_blue_edge_px), (res.edge_red_A, res.dist_red_edge_px)]:
         if np.isnan(dist):
             continue
-        ax.annotate('', xy=(edge, y), xytext=(res.halpha_A, y), arrowprops=dict(arrowstyle='<->', color='tab:red', lw=1))
+        ax.annotate('', xy=(edge, y), xytext=(res.line_A, y), arrowprops=dict(arrowstyle='<->', color='tab:red', lw=1))
         label = f'{dist:.0f} px'
         if dist >= 40:
-            ax.text((edge + res.halpha_A) / 2, y, label, color='tab:red', fontsize=8, ha='center', va='bottom', bbox=box)
+            ax.text((edge + res.line_A) / 2, y, label, color='tab:red', fontsize=8, ha='center', va='bottom', bbox=box)
         else:   # short arrow: put the label beside it
-            right = edge > res.halpha_A
+            right = edge > res.line_A
             ax.text(edge, y, ' ' + label if right else label + ' ', color='tab:red', fontsize=8,
                     ha='left' if right else 'right', va='center', bbox=box)
     dets = f'{res.DET_ID}' + (f' + {res.DET_ID_2}' if res.DET_ID_2 >= 0 else '')
@@ -606,23 +506,23 @@ def plot_exposure(ax, res, header, spec, combined):
     ax.set_yticks([])
 
 
-def plot_object(obj, description=''):
-    combined, exposures = ex_spectra[obj]
-    rows = examples[examples['object_id'] == obj]
+def plot_object(object_id):
+    combined, exposures = spectra[object_id]
+    rows = results[results['object_id'] == object_id]
     fig, axes = plt.subplots(len(rows), 1, figsize=(11, 1.9 * len(rows) + 0.6), sharex=True)
     for ax, res in zip(np.atleast_1d(axes), rows.itertuples()):
-        header, spec = exposures[res.PTGID]
-        plot_exposure(ax, res, header, spec, combined)
+        plot_exposure(ax, res, *exposures[res.PTGID], combined)
     np.atleast_1d(axes)[0].legend(loc='upper right', fontsize=8)
     np.atleast_1d(axes)[-1].set_xlabel('Wavelength [Å]')
-    fig.suptitle(f'Object {obj} (H-alpha at {ex_wl[obj]:.0f} Å): {description}', x=0.01, ha='left', fontsize=11)
+    fig.suptitle(f'Object {object_id} (H-alpha at {objects.loc[object_id, "halpha_A"]:.0f} Å): {EXAMPLES[object_id]}',
+                 x=0.01, ha='left', fontsize=11)
     fig.tight_layout(rect=(0, 0, 1, 0.98))
 ```
 
 ### 6.1 Hα on a detector in every exposure
 
 ```{code-cell} ipython3
-plot_object(-432264858417519146, EXAMPLES[-432264858417519146])
+plot_object(-432264858417519146)
 ```
 
 All four exposures have data at the line. In two of them the trace runs off its detector elsewhere in the spectrum, about 70 px from the line.
@@ -632,7 +532,7 @@ All four exposures have data at the line. In two of them the trace runs off its 
 ### 6.2 The trace runs off its detector in one exposure
 
 ```{code-cell} ipython3
-plot_object(-433245544416513843, EXAMPLES[-433245544416513843])
+plot_object(-433245544416513843)
 ```
 
 In PTGID 12134 the trace runs off its detector before it reaches the line, so the line is not observed in that exposure. In PTGID 12190 the line is on the detector but falls in a masked stretch (light grey), so it is not used there either. It is observed in the other six exposures.
@@ -642,7 +542,7 @@ In PTGID 12134 the trace runs off its detector before it reaches the line, so th
 ### 6.3 Two detectors: line close to the gap
 
 ```{code-cell} ipython3
-plot_object(-432639167415754523, EXAMPLES[-432639167415754523])
+plot_object(-432639167415754523)
 ```
 
 In one exposure (PTGID 12133) the trace spans two detectors, and the line is on a detector only about 25 px from the gap. The other exposures of this object show more of the cases above.
@@ -652,7 +552,7 @@ In one exposure (PTGID 12133) the trace spans two detectors, and the line is on 
 ### 6.4 Two detectors: line farther from the gap
 
 ```{code-cell} ipython3
-plot_object(-432363382416243092, EXAMPLES[-432363382416243092])
+plot_object(-432363382416243092)
 ```
 
 In one exposure (PTGID 12191) the trace spans two detectors, and the line is on a detector about 76 px from the gap.
@@ -662,7 +562,7 @@ In one exposure (PTGID 12191) the trace spans two detectors, and the line is on 
 ### 6.5 The line falls in the gap
 
 ```{code-cell} ipython3
-plot_object(-432457512416645747, EXAMPLES[-432457512416645747])
+plot_object(-432457512416645747)
 ```
 
 In one exposure (PTGID 12135) the line falls in the gap between two detectors, and in another (12134) it is off the detector. In both it is not observed. The combined spectrum gets the line from the other exposures.
@@ -672,47 +572,30 @@ In one exposure (PTGID 12135) the line falls in the gap between two detectors, a
 The status describes **where the line wavelength falls on the detectors**, not whether the line is detected in that exposure.
 SPE measures the line in the combined spectrum. A single exposure has about 1/√N of its S/N, so a fainter line can be lost in the noise of one exposure even when it is `on detector`.
 
-+++
+### 6.6 Check against the SPE catalogue
 
-## 7. Results for the whole sample
-
-For the random sample of `N_SAMPLE` emitters from section 2: how often does the Hα line fall on a detector, in a gap, or off the detector in individual exposures?
-Traces that span two detectors are rare in the wide survey (a few per cent of exposures), so the sample contains only a few of them.
-
-```{code-cell} ipython3
-print(results['line_status'].value_counts().to_string(), '\n')
-pd.crosstab(np.where(results['DET_ID_2'] >= 0, 'two detectors', 'one detector'), results['line_status'], margins=True)
-```
-
-**Check against SPE.** For each object, compare the number of exposures in which we find the line on a detector
+For each example, compare the number of exposures in which we find the line on a detector
 with `spe_line_n_dith`, the number of exposures that SPE reports for the line.
 
 ```{code-cell} ipython3
-per_object = results.groupby('object_id').agg(
+per_object = results.groupby('example').agg(
     n_exposures=('PTGID', 'size'),
     n_on_detector=('line_status', lambda s: (s == 'on detector').sum()),
     n_masked=('line_status', lambda s: s.isin(['on detector (masked bins)', 'masked region']).sum()),
-    n_gap_or_off=('line_status', lambda s: s.isin(['in gap', 'off detector']).sum()),
-    spe_line_n_dith=('spe_line_n_dith', 'first'))
-diff = per_object['spe_line_n_dith'] - per_object['n_on_detector']
-print(f'n_on_detector = spe_line_n_dith for {(diff == 0).mean():.0%} of objects')
-print(f'n_on_detector <= spe_line_n_dith <= n_on_detector + n_masked for '
-      f'{((diff >= 0) & (diff <= per_object["n_masked"])).mean():.0%} of objects')
-print(f'spe_line_n_dith > n_exposures - n_gap_or_off (SPE counts more exposures than have the line on a detector) for '
-      f'{(per_object["spe_line_n_dith"] > per_object["n_exposures"] - per_object["n_gap_or_off"]).sum()} objects')
-per_object[diff != 0].head(10)
+    n_gap_or_off=('line_status', lambda s: s.isin(['in gap', 'off detector']).sum()))
+per_object['spe_line_n_dith'] = objects.set_index('example')['spe_line_n_dith']
+per_object
 ```
 
-The two counts agree exactly for most objects. Where they differ, there are two cases:
-- **The line is on masked bins in some exposures.** SPE counts some of these exposures and not others.
-- **SPE uses fewer exposures than we find on a detector.** These exposures were left out by the pipeline for reasons not visible in the masks used here.
+For examples 1 to 4 the two counts agree exactly: the exposures in which the line is off the detector or in a masked region are the ones SPE does not count.
+For example 5, SPE counts three exposures: the two with the line on a detector, and the one with a few masked bins at the line.
+It counts neither the exposure where we place the line in the gap nor the one where it is off the detector.
 
-The last line printed above checks the opposite case: objects where SPE counts more exposures than have the line on a detector.
-That would point to a line we place in a gap or off the detector that SPE nevertheless measured.
+Five hand-picked objects illustrate the method; they are not a statistical test of it.
 
 +++
 
-## 8. Check your own object
+## 7. Check your own object
 
 `line_position` runs all of the above for one object and one wavelength.
 The wavelength can be a measured line or a prediction, e.g. `6564.6 * (1 + z)` for Hα (vacuum).
@@ -723,20 +606,12 @@ def line_position(object_id, wavelength, half_window=HALF_WINDOW):
     # Return one row per exposure: where `wavelength` falls in that exposure's spectrum of `object_id`.
     rows = Irsa.query_tap(f'''SELECT path, hdu FROM euclid.objectid_spectrafile_association_dr1
                                WHERE objectid = {object_id}''').to_table()
-    out = []
-    for path, hdu in zip(rows['path'], rows['hdu']):
-        combined, exposures = read_object(path, int(hdu))
-        band = np.flatnonzero(combined['NDITH'] > 0)[[0, -1]]
-        for ptgid, (header, spec) in exposures.items():
-            out.append(dict(object_id=object_id, PTGID=ptgid, grism=header['GWA_POS'], tilt=header['GWA_TILT'],
-                            DET_ID=header['DET_ID'], DET_ID_2=header.get('DET_ID_2', -1), line_A=round(wavelength, 1),
-                            **classify(header, spec, band, wavelength, half_window)))
-    return pd.DataFrame(out)
+    return pd.concat([classify_object(object_id, wavelength, *read_object(path, int(hdu)), half_window)
+                      for path, hdu in zip(rows['path'], rows['hdu'])], ignore_index=True)
 
 
-# example: object 6.5, at its SPE H-alpha wavelength
-obj = -432457512416645747
-line_position(obj, ex_wl[obj])
+# example 5, at the H-alpha wavelength predicted from its SPE redshift (z = 1.0187)
+line_position(-432457512416645747, 6564.6 * (1 + 1.0187))
 ```
 
 ## Caveats
@@ -757,7 +632,7 @@ line_position(obj, ex_wl[obj])
 
 ## About This Notebook
 
-**Last updated:** 2 December 2026
+**Last updated:** 22 December 2026
 
 This notebook was written and contributed by its authors.
 When last checked, it ran without error in an environment set up with the install instructions above.
